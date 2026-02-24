@@ -1,0 +1,204 @@
+# =============================================================================
+# LTX-2 Audio-Video Large LoRA Training (DoRA + Prodigy+Schedule-Free)
+# =============================================================================
+#
+# Recommended preset for high-capacity LoRA training on LTX-2.
+# This config is tuned for:
+#   - DoRA adapters
+#   - Prodigy+Schedule-Free optimizer
+#   - Large LoRA rank (128 by default, easy switch to 256)
+#
+# Notes:
+#   - This preset prioritizes quality and capacity over speed.
+#   - It is meant for powerful GPUs and long runs.
+#   - Validation sampling during training is supported with Schedule-Free.
+#
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Model Configuration
+# -----------------------------------------------------------------------------
+model:
+  model_path: "path/to/ltx-2-model.safetensors"
+  text_encoder_path: "path/to/gemma-text-encoder"
+  training_mode: "lora"
+  load_checkpoint: null
+
+# -----------------------------------------------------------------------------
+# LoRA Configuration
+# -----------------------------------------------------------------------------
+lora:
+  # Large LoRA setup:
+  #   - rank 128 is a strong baseline for high-quality style/concept transfer
+  #   - for extra capacity, use rank 256 + alpha 256
+  rank: 128
+  alpha: 128
+  dropout: 0.0
+
+  # DoRA improves expressivity and tends to help at large ranks.
+  use_dora: true
+
+  # LoRA+ is optional with Prodigy+SF.
+  # Default: disabled for maximum predictability on very large-rank runs.
+  loraplus_lr_ratio: null
+  loraplus_lr_embedding: null
+  # Optional LoRA+ experiment:
+  # loraplus_lr_ratio: 8
+
+  # Global attention targeting for audio+video branches.
+  target_modules:
+    - "to_k"
+    - "to_q"
+    - "to_v"
+    - "to_out.0"
+    # Optional extra capacity:
+    # - "ff.net.0.proj"
+    # - "ff.net.2"
+    # - "audio_ff.net.0.proj"
+    # - "audio_ff.net.2"
+
+# -----------------------------------------------------------------------------
+# Training Strategy
+# -----------------------------------------------------------------------------
+training_strategy:
+  name: "text_to_video"
+  first_frame_conditioning_p: 0.5
+  with_audio: true
+  audio_latents_dir: "audio_latents"
+
+# -----------------------------------------------------------------------------
+# Optimization
+# -----------------------------------------------------------------------------
+optimization:
+  # Prodigy+Schedule-Free best practice:
+  # - learning_rate at 1.0
+  # - scheduler constant
+  # - no external grad clipping
+  learning_rate: 1.0
+
+  # Recommended step budget for large LoRA:
+  # - rank 128: ~4k-7k
+  # - rank 256: ~6k-10k
+  steps: 6000
+
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  max_grad_norm: 0.0
+
+  optimizer_type: "prodigy_plus_schedulefree"
+  scheduler_type: "constant"
+  scheduler_params: {}
+
+  prodigy_plus_schedulefree:
+    use_schedulefree: true
+
+    # Recommended beta pair for Schedule-Free.
+    betas: [0.95, 0.99]
+    beta3: null
+
+    weight_decay: 0.01
+    weight_decay_by_lr: true
+
+    d0: 1e-6
+    d_coef: 1.0
+    d_limiter: true
+    prodigy_steps: 0
+
+    # 0 = original Schedule-Free averaging.
+    schedulefree_c: 0.0
+
+    # StableAdamW path (default and recommended).
+    eps: 1e-8
+    use_stableadamw: true
+
+    split_groups: true
+    split_groups_mean: false
+    factored: true
+    factored_fp32: true
+    use_bias_correction: false
+    use_speed: false
+    stochastic_rounding: true
+    fused_back_pass: false
+
+    # Experimental options (keep disabled for baseline stability).
+    use_cautious: false
+    use_grams: false
+    use_adopt: false
+    use_orthograd: false
+    use_focus: false
+
+  enable_gradient_checkpointing: true
+
+# -----------------------------------------------------------------------------
+# Acceleration
+# -----------------------------------------------------------------------------
+acceleration:
+  mixed_precision_mode: "bf16"
+  quantization: null
+  load_text_encoder_in_8bit: false
+
+# -----------------------------------------------------------------------------
+# Data
+# -----------------------------------------------------------------------------
+data:
+  preprocessed_data_root: "/path/to/preprocessed/data"
+  num_dataloader_workers: 2
+
+# -----------------------------------------------------------------------------
+# Validation
+# -----------------------------------------------------------------------------
+validation:
+  prompts:
+    - "A cinematic close-up of a woman standing in a rainy neon-lit street at night, water droplets on her jacket, shallow depth of field, dramatic lighting, subtle camera motion, realistic skin texture, ambient city soundscape."
+    - "A medium shot of a chef in a modern kitchen plating a gourmet dish with precise hand movements, steam rising from the food, stainless steel reflections, natural motion blur, crisp detail, realistic kitchen ambience."
+
+  negative_prompt: "worst quality, inconsistent motion, blurry, jittery, distorted"
+  images: null
+
+  video_dims: [576, 576, 89]
+  frame_rate: 25.0
+  seed: 42
+  inference_steps: 30
+  interval: 100
+  videos_per_prompt: 1
+  guidance_scale: 4.0
+  stg_scale: 1.0
+  stg_blocks: [29]
+  stg_mode: "stg_av"
+  generate_audio: true
+  skip_initial_validation: false
+
+# -----------------------------------------------------------------------------
+# Checkpointing
+# -----------------------------------------------------------------------------
+checkpoints:
+  interval: 500
+  keep_last_n: 3
+  precision: "bfloat16"
+
+# -----------------------------------------------------------------------------
+# Integrations
+# -----------------------------------------------------------------------------
+hub:
+  push_to_hub: false
+  hub_model_id: null
+
+wandb:
+  enabled: false
+  project: "ltxv-trainer"
+  entity: null
+  tags: ["ltx2", "lora", "dora", "prodigy-sf", "large-rank"]
+  log_validation_videos: true
+
+# -----------------------------------------------------------------------------
+# Flow Matching
+# -----------------------------------------------------------------------------
+flow_matching:
+  timestep_sampling_mode: "shifted_logit_normal"
+  timestep_sampling_params: {}
+
+# -----------------------------------------------------------------------------
+# Global
+# -----------------------------------------------------------------------------
+seed: 42
+output_dir: "outputs/ltx2_av_lora_dora_prodigy_large"

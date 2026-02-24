@@ -58,6 +58,19 @@ lora:
   # Can help with regularization if overfitting occurs
   dropout: 0.0
 
+  # Enable DoRA (Weight-Decomposed LoRA)
+  # DoRA can improve quality at lower ranks, with slightly higher compute overhead.
+  use_dora: false
+
+  # LoRA+ options (optional)
+  # loraplus_lr_ratio applies a larger LR to LoRA-B vs LoRA-A (eta_B / eta_A).
+  # Typical starting value: 8-16. Leave null to disable LoRA+.
+  loraplus_lr_ratio: null
+
+  # Optional dedicated LR for embedding adapters when using LoRA+.
+  # Not typically needed for LTX-2 transformer LoRA training.
+  loraplus_lr_embedding: null
+
   # Which transformer modules to apply LoRA to
   # The LTX-2 transformer has separate attention and FFN blocks for video and audio:
   #
@@ -135,7 +148,10 @@ optimization:
   # Maximum gradient norm for clipping (helps training stability)
   max_grad_norm: 1.0
 
-  # Optimizer type: "adamw" (standard) or "adamw8bit" (memory-efficient)
+  # Optimizer type:
+  # - "adamw" (standard)
+  # - "adamw8bit" (memory-efficient)
+  # - "prodigy_plus_schedulefree" (adaptive LR + schedule-free)
   optimizer_type: "adamw"
 
   # Learning rate scheduler type
@@ -144,6 +160,11 @@ optimization:
 
   # Additional scheduler parameters (depends on scheduler_type)
   scheduler_params: { }
+
+  # Optional: Prodigy+Schedule-Free optimizer settings
+  # Only used when optimizer_type: "prodigy_plus_schedulefree"
+  # When use_schedulefree=true, set scheduler_type: "constant"
+  prodigy_plus_schedulefree: null
 
   # Enable gradient checkpointing to reduce memory usage
   # Recommended for training with limited GPU memory
