@@ -27,6 +27,8 @@ Check out our example configurations in the `configs` directory:
 - 📄 [Audio-Video LoRA Training](../configs/ltx2_av_lora.yaml) - Joint audio-video generation training
 - 📄 [Audio-Video LoRA Training (Low VRAM)](../configs/ltx2_av_lora_low_vram.yaml) - Memory-optimized config for 32GB
   GPUs (uses 8-bit optimizer, INT8 quantization, and reduced LoRA rank)
+- 📄 [Large DoRA + Prodigy+Schedule-Free LoRA](../configs/ltx2_av_lora_dora_prodigy_large.yaml) - High-capacity preset
+  for rank 128/256 training
 - 📄 [IC-LoRA Training](../configs/ltx2_v2v_ic_lora.yaml) - Video-to-video transformation training
 
 ## ⚙️ Configuration Sections
@@ -61,9 +63,12 @@ LoRA-specific fine-tuning parameters (only used when `training_mode: "lora"`).
 
 ```yaml
 lora:
-  rank: 32         # LoRA rank (higher = more parameters)
-  alpha: 32        # LoRA alpha scaling factor
-  dropout: 0.0     # Dropout probability (0.0-1.0)
+  rank: 32                  # LoRA rank (higher = more parameters)
+  alpha: 32                 # LoRA alpha scaling factor
+  dropout: 0.0              # Dropout probability (0.0-1.0)
+  use_dora: false           # Enable DoRA adapters
+  loraplus_lr_ratio: null   # Enable LoRA+ when set (eta_B / eta_A, >=1)
+  loraplus_lr_embedding: null # Optional LoRA+ LR for embedding adapters
   target_modules: # Modules to apply LoRA to
     - "to_k"
     - "to_q"
@@ -73,12 +78,18 @@ lora:
 
 **Key parameters:**
 
-| Parameter        | Description                                                                     |
-|------------------|---------------------------------------------------------------------------------|
-| `rank`           | LoRA rank - higher values mean more trainable parameters (typical range: 8-128) |
-| `alpha`          | Alpha scaling factor - typically set equal to rank                              |
-| `dropout`        | Dropout probability for regularization                                          |
-| `target_modules` | List of transformer modules to apply LoRA adapters to (see below)               |
+| Parameter               | Description                                                                                     |
+|-------------------------|-------------------------------------------------------------------------------------------------|
+| `rank`                  | LoRA rank - higher values mean more trainable parameters (typical range: 8-128)               |
+| `alpha`                 | Alpha scaling factor - typically set equal to rank                                              |
+| `dropout`               | Dropout probability for regularization                                                          |
+| `use_dora`              | Enable DoRA (Weight-Decomposed LoRA)                                                            |
+| `loraplus_lr_ratio`     | Enable LoRA+ by setting LR ratio `eta_B / eta_A` (must be `>= 1`)                              |
+| `loraplus_lr_embedding` | Optional dedicated LR for embedding adapters when LoRA+ is enabled                              |
+| `target_modules`        | List of transformer modules to apply LoRA adapters to (see below)                               |
+
+> [!NOTE]
+> `loraplus_lr_embedding` requires `loraplus_lr_ratio` to be set.
 
 #### Understanding Target Modules
 
@@ -192,10 +203,11 @@ optimization:
   batch_size: 1                        # Batch size per GPU
   gradient_accumulation_steps: 1       # Steps to accumulate gradients
   max_grad_norm: 1.0                   # Gradient clipping threshold
-  optimizer_type: "adamw"              # "adamw" or "adamw8bit"
+  optimizer_type: "adamw"              # "adamw", "adamw8bit", or "prodigy_plus_schedulefree"
   scheduler_type: "linear"             # Scheduler type
   scheduler_params: { }                # Additional scheduler parameters
   enable_gradient_checkpointing: true  # Memory optimization
+  prodigy_plus_schedulefree: null      # Optional config block (only for prodigy_plus_schedulefree)
 ```
 
 **Key parameters:**
@@ -206,8 +218,31 @@ optimization:
 | `steps`                         | Total number of training steps                                                               |
 | `batch_size`                    | Batch size per GPU (reduce if running out of memory)                                         |
 | `gradient_accumulation_steps`   | Accumulate gradients over multiple steps                                                     |
+| `optimizer_type`                | Optimizer: `"adamw"`, `"adamw8bit"`, or `"prodigy_plus_schedulefree"`                        |
 | `scheduler_type`                | LR scheduler: `"constant"`, `"linear"`, `"cosine"`, `"cosine_with_restarts"`, `"polynomial"` |
 | `enable_gradient_checkpointing` | Trade training speed for GPU memory savings (recommended for large models)                   |
+
+#### Prodigy+Schedule-Free settings
+
+When `optimizer_type: "prodigy_plus_schedulefree"`, you can optionally set:
+
+```yaml
+optimization:
+  optimizer_type: "prodigy_plus_schedulefree"
+  learning_rate: 1.0       # Recommended by upstream optimizer docs
+  scheduler_type: "constant"
+  max_grad_norm: 0.0       # External clipping is ignored for this optimizer
+  prodigy_plus_schedulefree:
+    use_schedulefree: true
+    betas: [0.95, 0.99]    # Alternative recommended setting for Schedule-Free
+    d0: 1e-6
+    d_coef: 1.0
+    use_stableadamw: true
+    use_speed: false
+```
+
+> [!IMPORTANT]
+> If `use_schedulefree: true`, `scheduler_type` must be `"constant"` because the optimizer manages effective scheduling internally.
 
 ### AccelerationConfig
 

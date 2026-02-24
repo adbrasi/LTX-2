@@ -6,7 +6,7 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
-from ltx_trainer.config import LtxTrainerConfig
+from ltx_trainer.config import LtxTrainerConfig, ProdigyPlusScheduleFreeConfig
 
 
 def print_config(config: LtxTrainerConfig) -> None:
@@ -29,6 +29,11 @@ def print_config(config: LtxTrainerConfig) -> None:
     opt = cfg.optimization
     val = cfg.validation
     accel = cfg.acceleration
+    prodigy_cfg = (
+        (opt.prodigy_plus_schedulefree or ProdigyPlusScheduleFreeConfig())
+        if opt.optimizer_type == "prodigy_plus_schedulefree"
+        else None
+    )
 
     # Build sections: list of (section_title, [(key, value), ...])
     sections: list[tuple[str, list[tuple[str, str]]]] = [
@@ -50,6 +55,9 @@ def print_config(config: LtxTrainerConfig) -> None:
                 [
                     ("Rank / Alpha", f"{cfg.lora.rank} / {cfg.lora.alpha}"),
                     ("Dropout", str(cfg.lora.dropout)),
+                    ("DoRA", fmt(cfg.lora.use_dora)),
+                    ("LoRA+ LR Ratio", fmt(cfg.lora.loraplus_lr_ratio)),
+                    ("LoRA+ Emb LR", fmt(cfg.lora.loraplus_lr_embedding)),
                     ("Target Modules", fmt(cfg.lora.target_modules)),
                 ],
             )
@@ -64,20 +72,32 @@ def print_config(config: LtxTrainerConfig) -> None:
 
     sections.append(("🎯 Strategy", strategy_items))
 
+    optimization_items: list[tuple[str, str]] = [
+        ("Steps", f"[bold]{opt.steps:,}[/]"),
+        ("Learning Rate", f"{opt.learning_rate:.2e}"),
+        ("Batch Size", str(opt.batch_size)),
+        ("Grad Accumulation", str(opt.gradient_accumulation_steps)),
+        ("Optimizer", opt.optimizer_type),
+        ("Scheduler", opt.scheduler_type),
+        ("Max Grad Norm", str(opt.max_grad_norm)),
+        ("Grad Checkpointing", fmt(opt.enable_gradient_checkpointing)),
+    ]
+    if prodigy_cfg is not None:
+        optimization_items.extend(
+            [
+                ("Prodigy Use Schedule-Free", fmt(prodigy_cfg.use_schedulefree)),
+                ("Prodigy Betas", fmt(prodigy_cfg.betas)),
+                ("Prodigy d0 / d_coef", f"{prodigy_cfg.d0} / {prodigy_cfg.d_coef}"),
+                ("Prodigy StableAdamW", fmt(prodigy_cfg.use_stableadamw)),
+                ("Prodigy SPEED", fmt(prodigy_cfg.use_speed)),
+            ]
+        )
+
     sections.extend(
         [
             (
                 "⚡ Optimization",
-                [
-                    ("Steps", f"[bold]{opt.steps:,}[/]"),
-                    ("Learning Rate", f"{opt.learning_rate:.2e}"),
-                    ("Batch Size", str(opt.batch_size)),
-                    ("Grad Accumulation", str(opt.gradient_accumulation_steps)),
-                    ("Optimizer", opt.optimizer_type),
-                    ("Scheduler", opt.scheduler_type),
-                    ("Max Grad Norm", str(opt.max_grad_norm)),
-                    ("Grad Checkpointing", fmt(opt.enable_gradient_checkpointing)),
-                ],
+                optimization_items,
             ),
             (
                 "🚀 Acceleration",

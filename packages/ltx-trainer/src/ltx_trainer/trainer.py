@@ -1,8 +1,9 @@
 import os
 import time
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import torch
 import wandb
@@ -10,6 +11,7 @@ import yaml
 from accelerate import Accelerator, DistributedType
 from accelerate.utils import set_seed
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from peft.optimizers import create_loraplus_optimizer
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 from pydantic import BaseModel
@@ -28,7 +30,7 @@ from torch.utils.data import DataLoader
 from torchvision.transforms import functional as F  # noqa: N812
 
 from ltx_trainer import logger
-from ltx_trainer.config import LtxTrainerConfig
+from ltx_trainer.config import LtxTrainerConfig, ProdigyPlusScheduleFreeConfig
 from ltx_trainer.config_display import print_config
 from ltx_trainer.datasets import PrecomputedDataset
 from ltx_trainer.gpu_utils import free_gpu_memory, free_gpu_memory_context, get_gpu_memory_gb
@@ -89,6 +91,8 @@ class LtxvTrainer:
         self._dataset = None
         self._global_step = -1
         self._checkpoint_paths = []
+        self._optimizer_uses_schedulefree = False
+        self._use_external_gradient_clipping = True
         self._init_wandb()
 
     def train(  # noqa: PLR0912, PLR0915
@@ -169,7 +173,11 @@ class LtxvTrainer:
                     loss = self._training_step(batch)
                     self._accelerator.backward(loss)
 
-                    if self._accelerator.sync_gradients and cfg.optimization.max_grad_norm > 0:
+                    if (
+                        self._accelerator.sync_gradients
+                        and cfg.optimization.max_grad_norm > 0
+                        and self._use_external_gradient_clipping
+                    ):
                         self._accelerator.clip_grad_norm_(
                             self._trainable_params,
                             cfg.optimization.max_grad_norm,
@@ -198,6 +206,11 @@ class LtxvTrainer:
                             sampled_videos_paths = self._sample_videos(progress)
                             if sampled_videos_paths and self._config.wandb.log_validation_videos:
                                 self._log_validation_samples(sampled_videos_paths, cfg.validation.prompts)
+                        elif self._optimizer_uses_schedulefree:
+                            # Keep DDP workers numerically aligned with rank 0 when Schedule-Free
+                            # swaps weights for inference during validation sampling.
+                            with self._inference_optimizer_weights():
+                                pass
 
                     # Save checkpoint if needed
                     if (
@@ -463,12 +476,15 @@ class LtxvTrainer:
 
     def _setup_lora(self) -> None:
         """Configure LoRA adapters for the transformer. Only called in LoRA training mode."""
-        logger.debug(f"Adding LoRA adapter with rank {self._config.lora.rank}")
+        logger.debug(
+            f"Adding {'DoRA' if self._config.lora.use_dora else 'LoRA'} adapter with rank {self._config.lora.rank}"
+        )
         lora_config = LoraConfig(
             r=self._config.lora.rank,
             lora_alpha=self._config.lora.alpha,
             target_modules=self._config.lora.target_modules,
             lora_dropout=self._config.lora.dropout,
+            use_dora=self._config.lora.use_dora,
             init_lora_weights=True,
         )
         # Wrap the transformer with PEFT to add LoRA layers
@@ -506,6 +522,15 @@ class LtxvTrainer:
         # Adjust layer names to match internal format.
         # (Weights are saved in ComfyUI-compatible format, with "diffusion_model." prefix)
         state_dict = {k.replace("diffusion_model.", "", 1): v for k, v in state_dict.items()}
+
+        checkpoint_has_dora = any(".lora_magnitude_vector" in key for key in state_dict)
+        if checkpoint_has_dora != self._config.lora.use_dora:
+            checkpoint_type = "DoRA" if checkpoint_has_dora else "LoRA"
+            config_type = "DoRA" if self._config.lora.use_dora else "LoRA"
+            raise ValueError(
+                f"Checkpoint adapter type mismatch: checkpoint is {checkpoint_type} but config expects {config_type}. "
+                f"Please update lora.use_dora accordingly."
+            )
 
         # Load LoRA weights and verify all weights were loaded
         base_model = self._transformer.get_base_model()
@@ -610,15 +635,99 @@ class LtxvTrainer:
         opt_cfg = self._config.optimization
 
         lr = opt_cfg.learning_rate
+        optimizer_cls = None
+        prodigy_cfg: ProdigyPlusScheduleFreeConfig | None = None
+        optimizer_kwargs: dict = {"lr": lr}
+        self._optimizer_uses_schedulefree = False
+        self._use_external_gradient_clipping = True
+
         if opt_cfg.optimizer_type == "adamw":
-            optimizer = AdamW(self._trainable_params, lr=lr)
+            optimizer_cls = AdamW
         elif opt_cfg.optimizer_type == "adamw8bit":
             # noinspection PyUnresolvedReferences
             from bitsandbytes.optim import AdamW8bit  # noqa: PLC0415
 
-            optimizer = AdamW8bit(self._trainable_params, lr=lr)
+            optimizer_cls = AdamW8bit
+        elif opt_cfg.optimizer_type == "prodigy_plus_schedulefree":
+            # noinspection PyUnresolvedReferences
+            from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree  # noqa: PLC0415
+
+            prodigy_cfg = opt_cfg.prodigy_plus_schedulefree or ProdigyPlusScheduleFreeConfig()
+            optimizer_cls = ProdigyPlusScheduleFree
+            optimizer_kwargs = {
+                "lr": lr,
+                "betas": prodigy_cfg.betas,
+                "beta3": prodigy_cfg.beta3,
+                "weight_decay": prodigy_cfg.weight_decay,
+                "weight_decay_by_lr": prodigy_cfg.weight_decay_by_lr,
+                "d0": prodigy_cfg.d0,
+                "d_coef": prodigy_cfg.d_coef,
+                "d_limiter": prodigy_cfg.d_limiter,
+                "prodigy_steps": prodigy_cfg.prodigy_steps,
+                "schedulefree_c": prodigy_cfg.schedulefree_c,
+                "eps": prodigy_cfg.eps,
+                "split_groups": prodigy_cfg.split_groups,
+                "split_groups_mean": prodigy_cfg.split_groups_mean,
+                "factored": prodigy_cfg.factored,
+                "factored_fp32": prodigy_cfg.factored_fp32,
+                "use_bias_correction": prodigy_cfg.use_bias_correction,
+                "use_stableadamw": prodigy_cfg.use_stableadamw,
+                "use_schedulefree": prodigy_cfg.use_schedulefree,
+                "use_speed": prodigy_cfg.use_speed,
+                "stochastic_rounding": prodigy_cfg.stochastic_rounding,
+                "fused_back_pass": prodigy_cfg.fused_back_pass,
+                "use_cautious": prodigy_cfg.use_cautious,
+                "use_grams": prodigy_cfg.use_grams,
+                "use_adopt": prodigy_cfg.use_adopt,
+                "use_orthograd": prodigy_cfg.use_orthograd,
+                "use_focus": prodigy_cfg.use_focus,
+            }
+            self._optimizer_uses_schedulefree = prodigy_cfg.use_schedulefree
+
+            if opt_cfg.max_grad_norm > 0:
+                self._use_external_gradient_clipping = False
+                logger.warning(
+                    "optimization.max_grad_norm is ignored when using prodigy_plus_schedulefree. "
+                    "The optimizer already applies internal update scaling."
+                )
+
+            if lr != 1.0:
+                logger.warning(
+                    f"prodigy_plus_schedulefree is typically used with learning_rate=1.0, got {lr}. "
+                    "Proceeding with the configured value."
+                )
+
+            logger.info(
+                "Prodigy+Schedule-Free enabled "
+                f"(use_schedulefree={prodigy_cfg.use_schedulefree}, "
+                f"betas={prodigy_cfg.betas}, d0={prodigy_cfg.d0}, d_coef={prodigy_cfg.d_coef})"
+            )
         else:
             raise ValueError(f"Unknown optimizer type: {opt_cfg.optimizer_type}")
+
+        # LoRA+ can assign different LRs to LoRA-A and LoRA-B matrices.
+        use_loraplus = (
+            self._config.model.training_mode == "lora"
+            and self._config.lora is not None
+            and self._config.lora.loraplus_lr_ratio is not None
+        )
+        if use_loraplus:
+            loraplus_weight_decay = prodigy_cfg.weight_decay if prodigy_cfg is not None else 0.01
+            loraplus_kwargs = {"loraplus_weight_decay": loraplus_weight_decay}
+            if self._config.lora.loraplus_lr_embedding is not None:
+                loraplus_kwargs["loraplus_lr_embedding"] = self._config.lora.loraplus_lr_embedding
+
+            peft_model = self._accelerator.unwrap_model(self._transformer, keep_torch_compile=False)
+            optimizer = create_loraplus_optimizer(
+                peft_model,
+                optimizer_cls,
+                loraplus_lr_ratio=self._config.lora.loraplus_lr_ratio,
+                **optimizer_kwargs,
+                **loraplus_kwargs,
+            )
+            logger.info(f"LoRA+ enabled with lr ratio={self._config.lora.loraplus_lr_ratio}")
+        else:
+            optimizer = optimizer_cls(self._trainable_params, **optimizer_kwargs)
 
         # Add scheduler initialization
         lr_scheduler = self._create_scheduler(optimizer)
@@ -719,6 +828,27 @@ class LtxvTrainer:
                 "Monitor training stability and consider disabling quantization if issues arise."
             )
 
+    def _unwrap_optimizer(self) -> torch.optim.Optimizer:
+        """Unwrap Accelerate optimizer wrappers and return the underlying optimizer."""
+        optimizer = self._optimizer
+        while hasattr(optimizer, "optimizer"):
+            optimizer = optimizer.optimizer
+        return optimizer
+
+    @contextmanager
+    def _inference_optimizer_weights(self) -> Iterator[None]:
+        """Switch Schedule-Free optimizer weights to eval mode for inference/checkpointing."""
+        if not self._optimizer_uses_schedulefree:
+            yield
+            return
+
+        base_optimizer = self._unwrap_optimizer()
+        base_optimizer.eval()
+        try:
+            yield
+        finally:
+            base_optimizer.train()
+
     # Note: Use @torch.no_grad() instead of @torch.inference_mode() to avoid FSDP inplace update errors after validation
     @torch.no_grad()
     @free_gpu_memory_context(after=True)
@@ -733,105 +863,106 @@ class LtxvTrainer:
         self._optimizer.zero_grad(set_to_none=True)
         free_gpu_memory()
 
-        # Start sampling progress tracking
-        sampling_ctx = progress.start_sampling(
-            num_prompts=len(self._config.validation.prompts),
-            num_steps=inference_steps,
-        )
-
-        # Create validation sampler with loaded models and progress tracking
-        sampler = ValidationSampler(
-            transformer=self._transformer,
-            vae_decoder=self._vae_decoder,
-            vae_encoder=self._vae_encoder,
-            text_encoder=None,
-            audio_decoder=self._audio_vae if generate_audio else None,
-            vocoder=self._vocoder if generate_audio else None,
-            sampling_context=sampling_ctx,
-        )
-
-        output_dir = Path(self._config.output_dir) / "samples"
-        output_dir.mkdir(exist_ok=True, parents=True)
-
-        video_paths = []
-        width, height, num_frames = self._config.validation.video_dims
-
-        for prompt_idx, prompt in enumerate(self._config.validation.prompts):
-            # Update progress to show current video
-            sampling_ctx.start_video(prompt_idx)
-
-            # Load conditioning image if provided
-            condition_image = None
-            if use_images:
-                image_path = self._config.validation.images[prompt_idx]
-                image = open_image_as_srgb(image_path)
-                # Convert PIL image to tensor [C, H, W] in [0, 1]
-                condition_image = F.to_tensor(image)
-
-            # Load reference video if provided (for IC-LoRA)
-            reference_video = None
-            if use_reference_videos:
-                ref_video_path = self._config.validation.reference_videos[prompt_idx]
-                # read_video returns [F, C, H, W] in [0, 1]
-                reference_video, _ = read_video(ref_video_path, max_frames=num_frames)
-
-            # Get cached embeddings for this prompt if available
-            cached_embeddings = (
-                self._cached_validation_embeddings[prompt_idx]
-                if self._cached_validation_embeddings is not None
-                else None
+        with self._inference_optimizer_weights():
+            # Start sampling progress tracking
+            sampling_ctx = progress.start_sampling(
+                num_prompts=len(self._config.validation.prompts),
+                num_steps=inference_steps,
             )
 
-            # Create generation config
-            gen_config = GenerationConfig(
-                prompt=prompt,
-                negative_prompt=self._config.validation.negative_prompt,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                frame_rate=self._config.validation.frame_rate,
-                num_inference_steps=inference_steps,
-                guidance_scale=self._config.validation.guidance_scale,
-                seed=self._config.validation.seed,
-                condition_image=condition_image,
-                reference_video=reference_video,
-                reference_downscale_factor=self._config.validation.reference_downscale_factor,
-                generate_audio=generate_audio,
-                include_reference_in_output=self._config.validation.include_reference_in_output,
-                cached_embeddings=cached_embeddings,
-                stg_scale=self._config.validation.stg_scale,
-                stg_blocks=self._config.validation.stg_blocks,
-                stg_mode=self._config.validation.stg_mode,
+            # Create validation sampler with loaded models and progress tracking
+            sampler = ValidationSampler(
+                transformer=self._transformer,
+                vae_decoder=self._vae_decoder,
+                vae_encoder=self._vae_encoder,
+                text_encoder=None,
+                audio_decoder=self._audio_vae if generate_audio else None,
+                vocoder=self._vocoder if generate_audio else None,
+                sampling_context=sampling_ctx,
             )
 
-            # Generate sample
-            video, audio = sampler.generate(
-                config=gen_config,
-                device=self._accelerator.device,
-            )
+            output_dir = Path(self._config.output_dir) / "samples"
+            output_dir.mkdir(exist_ok=True, parents=True)
 
-            # Save output (image for single frame, video otherwise)
-            if IS_MAIN_PROCESS:
-                ext = "png" if num_frames == 1 else "mp4"
-                output_path = output_dir / f"step_{self._global_step:06d}_{prompt_idx + 1}.{ext}"
-                if num_frames == 1:
-                    save_image(video, output_path)
-                else:
-                    save_video(
-                        video_tensor=video,
-                        output_path=output_path,
-                        fps=self._config.validation.frame_rate,
-                        audio=audio,
-                        audio_sample_rate=self._vocoder.output_sample_rate if audio is not None else None,
-                    )
-                video_paths.append(output_path)
+            video_paths = []
+            width, height, num_frames = self._config.validation.video_dims
 
-        # Clean up progress tasks
-        sampling_ctx.cleanup()
+            for prompt_idx, prompt in enumerate(self._config.validation.prompts):
+                # Update progress to show current video
+                sampling_ctx.start_video(prompt_idx)
 
-        rel_outputs_path = output_dir.relative_to(self._config.output_dir)
-        logger.info(f"🎥 Validation samples for step {self._global_step} saved in {rel_outputs_path}")
-        return video_paths
+                # Load conditioning image if provided
+                condition_image = None
+                if use_images:
+                    image_path = self._config.validation.images[prompt_idx]
+                    image = open_image_as_srgb(image_path)
+                    # Convert PIL image to tensor [C, H, W] in [0, 1]
+                    condition_image = F.to_tensor(image)
+
+                # Load reference video if provided (for IC-LoRA)
+                reference_video = None
+                if use_reference_videos:
+                    ref_video_path = self._config.validation.reference_videos[prompt_idx]
+                    # read_video returns [F, C, H, W] in [0, 1]
+                    reference_video, _ = read_video(ref_video_path, max_frames=num_frames)
+
+                # Get cached embeddings for this prompt if available
+                cached_embeddings = (
+                    self._cached_validation_embeddings[prompt_idx]
+                    if self._cached_validation_embeddings is not None
+                    else None
+                )
+
+                # Create generation config
+                gen_config = GenerationConfig(
+                    prompt=prompt,
+                    negative_prompt=self._config.validation.negative_prompt,
+                    height=height,
+                    width=width,
+                    num_frames=num_frames,
+                    frame_rate=self._config.validation.frame_rate,
+                    num_inference_steps=inference_steps,
+                    guidance_scale=self._config.validation.guidance_scale,
+                    seed=self._config.validation.seed,
+                    condition_image=condition_image,
+                    reference_video=reference_video,
+                    reference_downscale_factor=self._config.validation.reference_downscale_factor,
+                    generate_audio=generate_audio,
+                    include_reference_in_output=self._config.validation.include_reference_in_output,
+                    cached_embeddings=cached_embeddings,
+                    stg_scale=self._config.validation.stg_scale,
+                    stg_blocks=self._config.validation.stg_blocks,
+                    stg_mode=self._config.validation.stg_mode,
+                )
+
+                # Generate sample
+                video, audio = sampler.generate(
+                    config=gen_config,
+                    device=self._accelerator.device,
+                )
+
+                # Save output (image for single frame, video otherwise)
+                if IS_MAIN_PROCESS:
+                    ext = "png" if num_frames == 1 else "mp4"
+                    output_path = output_dir / f"step_{self._global_step:06d}_{prompt_idx + 1}.{ext}"
+                    if num_frames == 1:
+                        save_image(video, output_path)
+                    else:
+                        save_video(
+                            video_tensor=video,
+                            output_path=output_path,
+                            fps=self._config.validation.frame_rate,
+                            audio=audio,
+                            audio_sample_rate=self._vocoder.output_sample_rate if audio is not None else None,
+                        )
+                    video_paths.append(output_path)
+
+            # Clean up progress tasks
+            sampling_ctx.cleanup()
+
+            rel_outputs_path = output_dir.relative_to(self._config.output_dir)
+            logger.info(f"🎥 Validation samples for step {self._global_step} saved in {rel_outputs_path}")
+            return video_paths
 
     @staticmethod
     def _log_training_stats(stats: TrainingStats) -> None:
@@ -850,61 +981,64 @@ class LtxvTrainer:
 
     def _save_checkpoint(self) -> Path | None:
         """Save the model weights."""
-        is_lora = self._config.model.training_mode == "lora"
-        is_fsdp = self._accelerator.distributed_type == DistributedType.FSDP
+        with self._inference_optimizer_weights():
+            is_lora = self._config.model.training_mode == "lora"
+            is_fsdp = self._accelerator.distributed_type == DistributedType.FSDP
 
-        # Prepare paths
-        save_dir = Path(self._config.output_dir) / "checkpoints"
-        prefix = "lora" if is_lora else "model"
-        filename = f"{prefix}_weights_step_{self._global_step:05d}.safetensors"
-        saved_weights_path = save_dir / filename
+            # Prepare paths
+            save_dir = Path(self._config.output_dir) / "checkpoints"
+            prefix = "lora" if is_lora else "model"
+            filename = f"{prefix}_weights_step_{self._global_step:05d}.safetensors"
+            saved_weights_path = save_dir / filename
 
-        # Get state dict (collective operation - all processes must participate)
-        self._accelerator.wait_for_everyone()
-        full_state_dict = self._accelerator.get_state_dict(self._transformer)
+            # Get state dict (collective operation - all processes must participate)
+            self._accelerator.wait_for_everyone()
+            full_state_dict = self._accelerator.get_state_dict(self._transformer)
 
-        if not IS_MAIN_PROCESS:
-            return None
+            if not IS_MAIN_PROCESS:
+                return None
 
-        save_dir.mkdir(exist_ok=True, parents=True)
+            save_dir.mkdir(exist_ok=True, parents=True)
 
-        # Determine save precision
-        save_dtype = torch.bfloat16 if self._config.checkpoints.precision == "bfloat16" else torch.float32
+            # Determine save precision
+            save_dtype = torch.bfloat16 if self._config.checkpoints.precision == "bfloat16" else torch.float32
 
-        # For LoRA: extract only adapter weights; for full: use as-is
-        if is_lora:
-            unwrapped = self._accelerator.unwrap_model(self._transformer, keep_torch_compile=False)
-            # For FSDP, pass full_state_dict since model params aren't directly accessible
-            state_dict = get_peft_model_state_dict(unwrapped, state_dict=full_state_dict if is_fsdp else None)
+            # For LoRA: extract only adapter weights; for full: use as-is
+            if is_lora:
+                unwrapped = self._accelerator.unwrap_model(self._transformer, keep_torch_compile=False)
+                # For FSDP, pass full_state_dict since model params aren't directly accessible
+                state_dict = get_peft_model_state_dict(unwrapped, state_dict=full_state_dict if is_fsdp else None)
 
-            # Remove "base_model.model." prefix added by PEFT
-            state_dict = {k.replace("base_model.model.", "", 1): v for k, v in state_dict.items()}
+                # Remove "base_model.model." prefix added by PEFT
+                state_dict = {k.replace("base_model.model.", "", 1): v for k, v in state_dict.items()}
 
-            # Convert to ComfyUI-compatible format (add "diffusion_model." prefix)
-            state_dict = {f"diffusion_model.{k}": v for k, v in state_dict.items()}
+                # Convert to ComfyUI-compatible format (add "diffusion_model." prefix)
+                state_dict = {f"diffusion_model.{k}": v for k, v in state_dict.items()}
 
-            # Cast to configured precision
-            state_dict = {k: v.to(save_dtype) if isinstance(v, Tensor) else v for k, v in state_dict.items()}
+                # Cast to configured precision
+                state_dict = {k: v.to(save_dtype) if isinstance(v, Tensor) else v for k, v in state_dict.items()}
 
-            # Build metadata for safetensors file
-            metadata = self._build_checkpoint_metadata()
+                # Build metadata for safetensors file
+                metadata = self._build_checkpoint_metadata()
 
-            # Save to disk with metadata
-            save_file(state_dict, saved_weights_path, metadata=metadata)
-        else:
-            # Cast to configured precision
-            full_state_dict = {k: v.to(save_dtype) if isinstance(v, Tensor) else v for k, v in full_state_dict.items()}
+                # Save to disk with metadata
+                save_file(state_dict, saved_weights_path, metadata=metadata)
+            else:
+                # Cast to configured precision
+                full_state_dict = {
+                    k: v.to(save_dtype) if isinstance(v, Tensor) else v for k, v in full_state_dict.items()
+                }
 
-            # Save to disk
-            self._accelerator.save(full_state_dict, saved_weights_path)
+                # Save to disk
+                self._accelerator.save(full_state_dict, saved_weights_path)
 
-        rel_path = saved_weights_path.relative_to(self._config.output_dir)
-        logger.info(f"💾 {prefix.capitalize()} weights for step {self._global_step} saved in {rel_path}")
+            rel_path = saved_weights_path.relative_to(self._config.output_dir)
+            logger.info(f"💾 {prefix.capitalize()} weights for step {self._global_step} saved in {rel_path}")
 
-        # Keep track of checkpoint paths, and cleanup old checkpoints if needed
-        self._checkpoint_paths.append(saved_weights_path)
-        self._cleanup_checkpoints()
-        return saved_weights_path
+            # Keep track of checkpoint paths, and cleanup old checkpoints if needed
+            self._checkpoint_paths.append(saved_weights_path)
+            self._cleanup_checkpoints()
+            return saved_weights_path
 
     def _cleanup_checkpoints(self) -> None:
         """Clean up old checkpoints."""

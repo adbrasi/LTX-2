@@ -71,6 +71,11 @@ def extract_lora_target_modules(state_dict: dict[str, torch.Tensor]) -> list[str
     return sorted(target_modules)
 
 
+def is_dora_checkpoint(state_dict: dict[str, torch.Tensor]) -> bool:
+    """Check if a checkpoint contains DoRA magnitude vectors."""
+    return any(".lora_magnitude_vector" in key for key in state_dict)
+
+
 def load_lora_weights(transformer: torch.nn.Module, lora_path: str | Path) -> torch.nn.Module:
     """Load LoRA weights into the transformer model.
     The LoRA rank and target modules are automatically detected from the checkpoint.
@@ -95,6 +100,9 @@ def load_lora_weights(transformer: torch.nn.Module, lora_path: str | Path) -> to
         raise ValueError(f"Could not extract target modules from LoRA checkpoint: {lora_path}")
     print(f"  Detected {len(target_modules)} target modules")
 
+    use_dora = is_dora_checkpoint(state_dict)
+    print(f"  DoRA: {'yes' if use_dora else 'no'}")
+
     # Auto-detect rank from the first lora_A weight shape
     lora_rank = None
     for key, value in state_dict.items():
@@ -112,6 +120,7 @@ def load_lora_weights(transformer: torch.nn.Module, lora_path: str | Path) -> to
         lora_alpha=lora_rank,
         target_modules=target_modules,
         lora_dropout=0.0,
+        use_dora=use_dora,
         init_lora_weights=True,
     )
 

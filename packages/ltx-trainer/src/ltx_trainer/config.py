@@ -74,10 +74,185 @@ class LoraConfig(ConfigBaseModel):
         le=1.0,
     )
 
+    use_dora: bool = Field(
+        default=False,
+        description="Enable DoRA (Weight-Decomposed LoRA) adapters",
+    )
+
+    loraplus_lr_ratio: float | None = Field(
+        default=None,
+        description="LoRA+ learning-rate ratio (eta_B / eta_A). When set, LoRA-B uses this multiplier",
+        ge=1.0,
+    )
+
+    loraplus_lr_embedding: float | None = Field(
+        default=None,
+        description="Optional LoRA+ learning rate for embedding adapters",
+        gt=0,
+    )
+
     target_modules: list[str] = Field(
         default=["to_k", "to_q", "to_v", "to_out.0"],
         description="List of modules to target with LoRA",
     )
+
+
+class ProdigyPlusScheduleFreeConfig(ConfigBaseModel):
+    """Configuration for the prodigy-plus-schedule-free optimizer."""
+
+    betas: tuple[float, float] = Field(
+        default=(0.9, 0.99),
+        description="Beta coefficients used by the optimizer",
+    )
+
+    beta3: float | None = Field(
+        default=None,
+        description="Optional beta3 term; when null uses sqrt(beta2)",
+    )
+
+    weight_decay: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Decoupled weight decay",
+    )
+
+    weight_decay_by_lr: bool = Field(
+        default=True,
+        description="Scale weight decay by the adaptive LR",
+    )
+
+    d0: float = Field(
+        default=1e-6,
+        gt=0.0,
+        description="Initial Prodigy step-size estimate",
+    )
+
+    d_coef: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Prodigy adaptation coefficient",
+    )
+
+    d_limiter: bool = Field(
+        default=True,
+        description="Limit early d growth for stability",
+    )
+
+    prodigy_steps: int = Field(
+        default=0,
+        ge=0,
+        description="Disable Prodigy adaptation after this many steps (0 = disabled)",
+    )
+
+    schedulefree_c: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Schedule-Free averaging strength (0 = original behavior)",
+    )
+
+    eps: float | None = Field(
+        default=1e-8,
+        description="Numerical epsilon; set null to enable Adam-atan2",
+    )
+
+    split_groups: bool = Field(
+        default=True,
+        description="Adapt d per parameter group",
+    )
+
+    split_groups_mean: bool = Field(
+        default=False,
+        description="Use harmonic mean d across groups when split_groups is true",
+    )
+
+    factored: bool = Field(
+        default=True,
+        description="Use Adafactor-style factored second moment",
+    )
+
+    factored_fp32: bool = Field(
+        default=True,
+        description="Store factored moments in float32",
+    )
+
+    use_bias_correction: bool = Field(
+        default=False,
+        description="Use RAdam-style bias correction",
+    )
+
+    use_stableadamw: bool = Field(
+        default=True,
+        description="Enable StableAdamW update scaling",
+    )
+
+    use_schedulefree: bool = Field(
+        default=True,
+        description="Enable Schedule-Free averaging",
+    )
+
+    use_speed: bool = Field(
+        default=False,
+        description="Enable SPEED variant",
+    )
+
+    stochastic_rounding: bool = Field(
+        default=True,
+        description="Use stochastic rounding for bf16 parameters",
+    )
+
+    fused_back_pass: bool = Field(
+        default=False,
+        description="Set true only when using a fused backward-pass pipeline",
+    )
+
+    use_cautious: bool = Field(
+        default=False,
+        description="Enable cautious updates",
+    )
+
+    use_grams: bool = Field(
+        default=False,
+        description="Enable grams updates",
+    )
+
+    use_adopt: bool = Field(
+        default=False,
+        description="Enable ADOPT-like update behavior",
+    )
+
+    use_orthograd: bool = Field(
+        default=False,
+        description="Enable OrthoGrad updates",
+    )
+
+    use_focus: bool = Field(
+        default=False,
+        description="Enable FOCUS updates",
+    )
+
+    @field_validator("betas")
+    @classmethod
+    def validate_betas(cls, v: tuple[float, float]) -> tuple[float, float]:
+        beta1, beta2 = v
+        if not 0.0 <= beta1 < 1.0:
+            raise ValueError(f"Invalid beta1 value: {beta1}. Must satisfy 0 <= beta1 < 1")
+        if not 0.0 <= beta2 < 1.0:
+            raise ValueError(f"Invalid beta2 value: {beta2}. Must satisfy 0 <= beta2 < 1")
+        return v
+
+    @field_validator("beta3")
+    @classmethod
+    def validate_beta3(cls, v: float | None) -> float | None:
+        if v is not None and not 0.0 <= v < 1.0:
+            raise ValueError(f"Invalid beta3 value: {v}. Must satisfy 0 <= beta3 < 1")
+        return v
+
+    @field_validator("eps")
+    @classmethod
+    def validate_eps(cls, v: float | None) -> float | None:
+        if v is not None and v <= 0:
+            raise ValueError(f"Invalid eps value: {v}. Must be > 0 or null")
+        return v
 
 
 def _get_strategy_discriminator(v: dict | TrainingStrategyConfigBase) -> str:
@@ -122,9 +297,14 @@ class OptimizationConfig(ConfigBaseModel):
         description="Maximum gradient norm for clipping",
     )
 
-    optimizer_type: Literal["adamw", "adamw8bit"] = Field(
+    optimizer_type: Literal["adamw", "adamw8bit", "prodigy_plus_schedulefree"] = Field(
         default="adamw",
         description="Type of optimizer to use for training",
+    )
+
+    prodigy_plus_schedulefree: ProdigyPlusScheduleFreeConfig | None = Field(
+        default=None,
+        description="Configuration for prodigy-plus-schedule-free optimizer",
     )
 
     scheduler_type: Literal[
@@ -516,5 +696,26 @@ class LtxTrainerConfig(ConfigBaseModel):
         # Check that LoRA config is provided when using video_to_video strategy
         if self.training_strategy.name == "video_to_video" and self.model.training_mode != "lora":
             raise ValueError("Training mode must be 'lora' when using video_to_video strategy")
+
+        # LoRA+ checks
+        if self.lora and self.lora.loraplus_lr_embedding is not None and self.lora.loraplus_lr_ratio is None:
+            raise ValueError("lora.loraplus_lr_embedding requires lora.loraplus_lr_ratio to be set")
+
+        if self.model.training_mode != "lora" and self.lora and self.lora.loraplus_lr_ratio is not None:
+            raise ValueError("lora.loraplus_lr_ratio is only valid when model.training_mode is 'lora'")
+
+        # Prodigy+Schedule-Free checks
+        if self.optimization.optimizer_type == "prodigy_plus_schedulefree":
+            prodigy_cfg = self.optimization.prodigy_plus_schedulefree or ProdigyPlusScheduleFreeConfig()
+            if prodigy_cfg.use_schedulefree and self.optimization.scheduler_type != "constant":
+                raise ValueError(
+                    "optimization.scheduler_type must be 'constant' when using "
+                    "optimization.optimizer_type='prodigy_plus_schedulefree' with use_schedulefree=true"
+                )
+        elif self.optimization.prodigy_plus_schedulefree is not None:
+            raise ValueError(
+                "optimization.prodigy_plus_schedulefree is only valid when "
+                "optimization.optimizer_type='prodigy_plus_schedulefree'"
+            )
 
         return self

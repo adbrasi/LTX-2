@@ -30,6 +30,8 @@ All detailed guides and technical documentation are in the [docs](./docs/) direc
 - **Nvidia GPU with 80GB+ VRAM** - Recommended for the standard config. For GPUs with 32GB VRAM (e.g., RTX 5090),
   use the [low VRAM config](configs/ltx2_av_lora_low_vram.yaml) which enables INT8 quantization and other
   memory optimizations
+- **Large-rank LoRA (128/256)** - Use the
+  [DoRA + Prodigy+Schedule-Free preset](configs/ltx2_av_lora_dora_prodigy_large.yaml)
 
 ---
 
